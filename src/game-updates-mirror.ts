@@ -6,6 +6,7 @@ type GameUpdate = {
   id: number;
   title: string;
   content: string;
+  imageUrl?: string | null;
   createdAt: string;
   authorNick: string | null;
 };
@@ -142,6 +143,29 @@ function getPublicGameUrl() {
   return config.POKEGLORY_PUBLIC_URL?.replace(/\/+$/, "") || "https://pokeglory.pl";
 }
 
+function resolveUpdateImageUrl(value: GameUpdate["imageUrl"]) {
+  const image = value?.trim();
+  if (!image) return null;
+
+  try {
+    const url = new URL(
+      image,
+      image.startsWith("/") ? getPublicGameUrl() : undefined,
+    );
+    if (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      !url.username &&
+      !url.password
+    ) {
+      return url.href;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
 function expandPokeGloryLinks(content: string) {
   const publicUrl = getPublicGameUrl();
 
@@ -153,10 +177,15 @@ function expandPokeGloryLinks(content: string) {
 
 function buildUpdateEmbed(update: GameUpdate, mirror: GameUpdatesMirrorConfig) {
   const createdAt = new Date(update.createdAt);
+  const imageUrl = resolveUpdateImageUrl(update.imageUrl);
   const embed = new EmbedBuilder()
     .setColor(mirror.color)
     .setTitle(escapeMarkdown(update.title).slice(0, 256))
     .setDescription(escapeMarkdown(expandPokeGloryLinks(update.content)).slice(0, 4096));
+
+  if (imageUrl) {
+    embed.setImage(imageUrl);
+  }
 
   if (!Number.isNaN(createdAt.getTime())) {
     embed.setTimestamp(createdAt);
