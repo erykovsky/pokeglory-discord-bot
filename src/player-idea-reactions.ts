@@ -7,6 +7,7 @@ import type {
 } from "discord.js";
 
 import { config } from "./config";
+import { IdeaOpinionSync } from "./idea-opinion-sync";
 
 const IDEA_REACTIONS = ["👍", "👎"] as const;
 const STARTER_MESSAGE_RETRY_COUNT = 8;
@@ -14,7 +15,9 @@ const STARTER_MESSAGE_RETRY_DELAY_MS = 750;
 const IDEA_RECONCILIATION_INTERVAL_MS = 5 * 60 * 1000;
 const IDEA_EMBED_FOOTER_TEXT = "PokeGlory - Pomysły graczy";
 const importingIdeaThreadIds = new Set<string>();
-const syncedIdeaOpinionMessageIds = new Set<string>();
+const opinionSync = new IdeaOpinionSync(
+  process.env.NODE_ENV === "production" ? "data/idea-opinions.json" : undefined
+);
 let playerIdeaReactionsStarted = false;
 
 function wait(ms: number) {
@@ -264,55 +267,55 @@ async function importIdeaOpinionMessage(
     return imported;
   }
 
-  const content = message.content.trim();
+  return sendIdeaOpinion(message, thread, "POST");
+}
 
-  if (!content) {
-    console.info(`[ideas] Pominięto pustą wiadomość w poście ${thread.id}.`);
-    return false;
-  }
+function sendIdeaOpinion(
+  message: Message,
+  thread: ThreadChannel,
+  method: "POST" | "PATCH"
+) {
+  return opinionSync.send(message.id, message.content, async (content) => {
+    const response = await fetch(
+      `${config.POKEGLORY_API_URL}/api/discord/ideas/opinions`,
+      {
+        method,
+        signal: AbortSignal.timeout(15000),
+        redirect: "error",
+        headers: {
+          "content-type": "application/json",
+          "x-discord-bot-secret": config.POKEGLORY_DISCORD_BOT_SECRET ?? "",
+        },
+        body: JSON.stringify({
+          threadId: thread.id,
+          messageId: message.id,
+          threadTitle: thread.name,
+          threadUrl: message.url,
+          content,
+          discordAuthorId: message.author.id,
+          discordAuthorName: getDiscordAuthorName(message),
+        }),
+      }
+    ).catch((error: unknown) => {
+      console.warn("[ideas] Nie udało się wysłać opinii do gry:", error);
+      return null;
+    });
 
-  console.info(
-    `[ideas] Wysyłam opinię z Discorda do gry: thread=${thread.id}, message=${message.id}`
-  );
+    if (!response?.ok) {
+      const responseText = await response?.text().catch(() => "");
 
-  const response = await fetch(
-    `${config.POKEGLORY_API_URL}/api/discord/ideas/opinions`,
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-discord-bot-secret": config.POKEGLORY_DISCORD_BOT_SECRET ?? "",
-      },
-      body: JSON.stringify({
-        threadId: thread.id,
-        messageId: message.id,
-        threadTitle: thread.name,
-        threadUrl: message.url,
-        content,
-        discordAuthorId: message.author.id,
-        discordAuthorName:
-          message.member?.displayName ?? message.author.username,
-      }),
+      console.warn(
+        `[ideas] Gra nie przyjęła opinii z Discorda (${
+          response?.status ?? "brak odpowiedzi"
+        }): ${responseText}`
+      );
+
+      return false;
     }
-  ).catch((error: unknown) => {
-    console.warn("[ideas] Nie udało się wysłać opinii do gry:", error);
-    return null;
+
+    const result = await response.json().catch(() => null);
+    return result?.ok === true;
   });
-
-  if (!response?.ok) {
-    const responseText = await response?.text().catch(() => "");
-
-    console.warn(
-      `[ideas] Gra nie przyjęła opinii z Discorda (${
-        response?.status ?? "brak odpowiedzi"
-      }): ${responseText}`
-    );
-
-    return false;
-  }
-
-  syncedIdeaOpinionMessageIds.add(message.id);
-  return true;
 }
 
 async function reconcileIdeaThread(thread: ThreadChannel) {
@@ -340,7 +343,7 @@ async function reconcileIdeaThread(thread: ThreadChannel) {
         message.id !== starterMessage.id &&
         !message.author.bot &&
         message.content.trim().length > 0 &&
-        !syncedIdeaOpinionMessageIds.has(message.id)
+        !opinionSync.matches(message.id, message.content)
     )
     .sort((first, second) => first.createdTimestamp - second.createdTimestamp);
 
@@ -420,45 +423,7 @@ async function syncIdeaOpinionMessageUpdate(message: Message) {
     return;
   }
 
-  const content = message.content.trim();
-
-  if (!content) {
-    return;
-  }
-
-  const response = await fetch(
-    `${config.POKEGLORY_API_URL}/api/discord/ideas/opinions`,
-    {
-      method: "PATCH",
-      headers: {
-        "content-type": "application/json",
-        "x-discord-bot-secret": config.POKEGLORY_DISCORD_BOT_SECRET ?? "",
-      },
-      body: JSON.stringify({
-        threadId: thread.id,
-        messageId: message.id,
-        threadTitle: thread.name,
-        threadUrl: message.url,
-        content,
-        discordAuthorId: message.author.id,
-        discordAuthorName:
-          message.member?.displayName ?? message.author.username,
-      }),
-    }
-  ).catch((error: unknown) => {
-    console.warn("[ideas] Nie udało się wysłać edycji opinii do gry:", error);
-    return null;
-  });
-
-  if (!response?.ok) {
-    const responseText = await response?.text().catch(() => "");
-
-    console.warn(
-      `[ideas] Gra nie przyjęła edycji opinii z Discorda (${
-        response?.status ?? "brak odpowiedzi"
-      }): ${responseText}`
-    );
-  }
+  await sendIdeaOpinion(message, thread, "PATCH");
 }
 
 async function syncIdeaOpinionMessageDelete(message: Message) {
@@ -500,7 +465,9 @@ async function syncIdeaOpinionMessageDelete(message: Message) {
     return null;
   });
 
-  if (!response?.ok) {
+  if (response?.ok) {
+    opinionSync.forget(message.id);
+  } else {
     const responseText = await response?.text().catch(() => "");
 
     console.warn(

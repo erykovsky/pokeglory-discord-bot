@@ -5,3 +5,5 @@ yarn.lock
 pnpm-lock.yaml
 
 dist
+
+/data/idea-opinions.json*

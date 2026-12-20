@@ -85,3 +85,11 @@ własną kolekcję lub kartę na kanale.
 a `/wymiana` proponuje wymianę jednej karty za jedną.
 Wymiana trwa 10 minut i wymaga potwierdzenia tylko przez zaproszoną osobę.
 Bot usuwa przyciski po złapaniu, wymianie albo upływie czasu.
+
+## Opinie z Discorda
+
+RotomBot skraca długie opinie do limitu gry (1000 znaków) i zostawia pełną
+wiadomość na Discordzie. W produkcji przechowuje identyfikatory wiadomości
+i skróty SHA-256 zaakceptowanych wersji w `/app/data/idea-opinions.json`.
+Zachowaj wolumen `./data` przy podmianie. Brak tego pliku powoduje ponowne
+wysłanie widocznych opinii podczas pierwszej synchronizacji.
