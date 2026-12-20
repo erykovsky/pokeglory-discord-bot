@@ -11,8 +11,11 @@ import { config } from "./config";
 const IDEA_REACTIONS = ["👍", "👎"] as const;
 const STARTER_MESSAGE_RETRY_COUNT = 8;
 const STARTER_MESSAGE_RETRY_DELAY_MS = 750;
+const IDEA_RECONCILIATION_INTERVAL_MS = 5 * 60 * 1000;
 const IDEA_EMBED_FOOTER_TEXT = "PokeGlory - Pomysły graczy";
 const importingIdeaThreadIds = new Set<string>();
+const syncedIdeaOpinionMessageIds = new Set<string>();
+let playerIdeaReactionsStarted = false;
 
 function wait(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -218,28 +221,35 @@ async function importIdeaThread(
   }
 }
 
-async function importIdeaOpinionMessage(message: Message) {
+async function importIdeaOpinionMessage(
+  message: Message,
+  knownThread?: {
+    thread: ThreadChannel;
+    starterMessage: Message;
+  }
+) {
   if (message.author.bot) {
-    return;
+    return false;
   }
 
   if (!message.channel.isThread()) {
-    return;
+    return false;
   }
 
-  const thread = message.channel;
+  const thread = knownThread?.thread ?? message.channel;
   console.info(
     `[ideas] Otrzymano wiadomość w poście ${thread.id}; parent=${thread.parentId}; author=${message.author.id}; contentLength=${message.content.length}`
   );
 
-  if (!(await isIdeaThread(thread))) {
+  if (!knownThread && !(await isIdeaThread(thread))) {
     console.info(
       `[ideas] Pominięto wiadomość z posta ${thread.id}, bo to nie kanał pomysłów.`
     );
-    return;
+    return false;
   }
 
-  const starterMessage = await fetchStarterMessage(thread);
+  const starterMessage =
+    knownThread?.starterMessage ?? (await fetchStarterMessage(thread));
 
   if (starterMessage?.id === message.id) {
     const ideaMessage = await createCanonicalIdeaMessage(thread, message);
@@ -251,14 +261,14 @@ async function importIdeaOpinionMessage(message: Message) {
       );
     }
 
-    return;
+    return imported;
   }
 
   const content = message.content.trim();
 
   if (!content) {
     console.info(`[ideas] Pominięto pustą wiadomość w poście ${thread.id}.`);
-    return;
+    return false;
   }
 
   console.info(
@@ -297,7 +307,95 @@ async function importIdeaOpinionMessage(message: Message) {
         response?.status ?? "brak odpowiedzi"
       }): ${responseText}`
     );
+
+    return false;
   }
+
+  syncedIdeaOpinionMessageIds.add(message.id);
+  return true;
+}
+
+async function reconcileIdeaThread(thread: ThreadChannel) {
+  if (!(await isIdeaThread(thread))) {
+    return;
+  }
+
+  const starterMessage = await fetchStarterMessage(thread);
+
+  if (!starterMessage) {
+    console.warn(
+      `[ideas] Nie udało się pobrać wiadomości startowej tematu ${thread.id} podczas synchronizacji wyrównawczej.`
+    );
+    return;
+  }
+
+  if (!starterMessage.author.bot) {
+    await importIdeaThread(thread, starterMessage, starterMessage);
+  }
+
+  const messages = await thread.messages.fetch({ limit: 100 });
+  const humanOpinions = [...messages.values()]
+    .filter(
+      (message) =>
+        message.id !== starterMessage.id &&
+        !message.author.bot &&
+        message.content.trim().length > 0 &&
+        !syncedIdeaOpinionMessageIds.has(message.id)
+    )
+    .sort((first, second) => first.createdTimestamp - second.createdTimestamp);
+
+  for (const message of humanOpinions) {
+    await importIdeaOpinionMessage(message, {
+      thread,
+      starterMessage,
+    });
+  }
+}
+
+async function reconcileIdeaThreads(client: Client) {
+  const configuredChannel = config.POKEGLORY_IDEAS_CHANNEL_ID
+    ? await client.channels
+        .fetch(config.POKEGLORY_IDEAS_CHANNEL_ID)
+        .catch(() => null)
+    : null;
+  const ideasChannel =
+    configuredChannel ??
+    client.channels.cache.find(
+      (channel) =>
+        channel.isThreadOnly() &&
+        "name" in channel &&
+        typeof channel.name === "string" &&
+        isIdeaChannelName(channel.name)
+    );
+
+  if (!ideasChannel?.isThreadOnly()) {
+    console.warn(
+      "[ideas] Nie znaleziono kanału forum do synchronizacji wyrównawczej."
+    );
+    return;
+  }
+
+  const [activeThreads, archivedThreads] = await Promise.all([
+    ideasChannel.threads.fetchActive(),
+    ideasChannel.threads.fetchArchived({ type: "public", limit: 100 }),
+  ]);
+  const threads = new Map([
+    ...activeThreads.threads,
+    ...archivedThreads.threads,
+  ]);
+
+  for (const thread of threads.values()) {
+    await reconcileIdeaThread(thread).catch((error: unknown) => {
+      console.error(
+        `[ideas] Błąd synchronizacji wyrównawczej posta ${thread.id}:`,
+        error
+      );
+    });
+  }
+
+  console.info(
+    `[ideas] Synchronizacja wyrównawcza zakończona. Sprawdzono ${threads.size} postów.`
+  );
 }
 
 async function syncIdeaOpinionMessageUpdate(message: Message) {
@@ -503,6 +601,11 @@ async function syncIdeaReaction(reaction: MessageReaction, user: User) {
 }
 
 export function startPlayerIdeaReactions(client: Client) {
+  if (playerIdeaReactionsStarted) {
+    return;
+  }
+
+  playerIdeaReactionsStarted = true;
   console.info(
     `[ideas] Start synchronizacji pomysłów. channelId=${
       config.POKEGLORY_IDEAS_CHANNEL_ID ?? "brak"
@@ -600,4 +703,16 @@ export function startPlayerIdeaReactions(client: Client) {
       }
     );
   });
+
+  void reconcileIdeaThreads(client).catch((error: unknown) => {
+    console.error("[ideas] Błąd początkowej synchronizacji pomysłów:", error);
+  });
+
+  const reconciliationInterval = setInterval(() => {
+    void reconcileIdeaThreads(client).catch((error: unknown) => {
+      console.error("[ideas] Błąd okresowej synchronizacji pomysłów:", error);
+    });
+  }, IDEA_RECONCILIATION_INTERVAL_MS);
+
+  reconciliationInterval.unref();
 }

@@ -15,6 +15,7 @@ import {
 } from "discord.js";
 
 import { config } from "./config";
+import { startTicketSync, closeInGame, ticketSyncEnabled } from "./ticket-sync";
 
 const OPEN_TICKET_BUTTON_ID = "pokeglory-ticket:open";
 const CLOSE_TICKET_BUTTON_ID = "pokeglory-ticket:close";
@@ -51,7 +52,7 @@ function getTicketOwnerIdFromTopic(topic: string | null) {
 
 function isTicketTextChannel(channel: unknown): channel is TextChannel {
   return (
-    Boolean(channel) &&
+    channel != null &&
     typeof channel === "object" &&
     "type" in channel &&
     channel.type === ChannelType.GuildText &&
@@ -98,6 +99,9 @@ function buildTicketWelcomeEmbed(ticketNumber: number, member: GuildMember) {
       [
         `${member}, opisz błąd i dodaj screen lub nagranie, jeśli je masz.`,
         "Administrator sprawdzi zgłoszenie, gdy będzie dostępny.",
+        ...(ticketSyncEnabled()
+          ? ["Wiadomości z powiązanych kont trafiają też do Zgłoszeń w grze."]
+          : []),
       ].join("\n")
     )
     .setColor(0xef4444)
@@ -150,7 +154,7 @@ async function fetchTicketChannels(guild: Guild) {
 
   return channels.filter(
     (channel): channel is TextChannel =>
-      Boolean(channel) &&
+      channel != null &&
       channel.type === ChannelType.GuildText &&
       channel.parentId === config.DISCORD_TICKET_CATEGORY_ID
   );
@@ -194,6 +198,53 @@ async function getNextTicketNumber(guild: Guild) {
   return nextTicketNumber;
 }
 
+async function createPrivateChannel(
+  guild: Guild,
+  ownerId: string,
+  ticketNumber: number,
+  reportId?: number
+) {
+  const formattedTicketNumber = formatTicketNumber(ticketNumber);
+  const botUserId = guild.client.user.id;
+  return guild.channels.create({
+    name: `${TICKET_NAME_PREFIX}-${formattedTicketNumber}`,
+    type: ChannelType.GuildText,
+    parent: config.DISCORD_TICKET_CATEGORY_ID,
+    topic:
+      getTicketTopic({
+        ticketNumber,
+        ownerId,
+        status: "open",
+      }) + (reportId ? `; game-report:${reportId}` : ""),
+    reason: `Zgłoszenie błędu #${formattedTicketNumber} utworzone.`,
+    permissionOverwrites: [
+      {
+        id: guild.id,
+        deny: [PermissionFlagsBits.ViewChannel],
+      },
+      {
+        id: ownerId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks,
+        ],
+      },
+      {
+        id: botUserId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageChannels,
+        ],
+      },
+    ],
+  });
+}
+
 async function createTicketChannel(interaction: ButtonInteraction) {
   const guild = interaction.guild;
 
@@ -216,50 +267,11 @@ async function createTicketChannel(interaction: ButtonInteraction) {
 
   const ticketNumber = await getNextTicketNumber(guild);
   const formattedTicketNumber = formatTicketNumber(ticketNumber);
-  const botUserId = interaction.client.user?.id;
-
-  if (!botUserId) {
-    await interaction.editReply("Bot nie jest jeszcze gotowy.");
-    return;
-  }
-
-  const ticketChannel = await guild.channels.create({
-    name: `${TICKET_NAME_PREFIX}-${formattedTicketNumber}`,
-    type: ChannelType.GuildText,
-    parent: config.DISCORD_TICKET_CATEGORY_ID,
-    topic: getTicketTopic({
-      ticketNumber,
-      ownerId: member.id,
-      status: "open",
-    }),
-    reason: `Zgłoszenie błędu #${formattedTicketNumber} utworzone przez ${member.user.tag}.`,
-    permissionOverwrites: [
-      {
-        id: guild.id,
-        deny: [PermissionFlagsBits.ViewChannel],
-      },
-      {
-        id: member.id,
-        allow: [
-          PermissionFlagsBits.ViewChannel,
-          PermissionFlagsBits.SendMessages,
-          PermissionFlagsBits.ReadMessageHistory,
-          PermissionFlagsBits.AttachFiles,
-          PermissionFlagsBits.EmbedLinks,
-        ],
-      },
-      {
-        id: botUserId,
-        allow: [
-          PermissionFlagsBits.ViewChannel,
-          PermissionFlagsBits.SendMessages,
-          PermissionFlagsBits.ReadMessageHistory,
-          PermissionFlagsBits.ManageChannels,
-        ],
-      },
-    ],
-  });
-
+  const ticketChannel = await createPrivateChannel(
+    guild,
+    member.id,
+    ticketNumber
+  );
   await ticketChannel.send({
     content: `Nowe zgłoszenie błędu od ${member}.`,
     allowedMentions: {
@@ -298,6 +310,29 @@ async function closeTicketChannel(interaction: ButtonInteraction) {
   const ticketId = getTicketIdFromTopic(channel.topic);
   const ownerId = getTicketOwnerIdFromTopic(channel.topic);
   const formattedTicketId = ticketId ?? "000000";
+  if (
+    channel.parentId !== config.DISCORD_TICKET_CATEGORY_ID ||
+    !ownerId ||
+    !channel.topic?.includes("ticket-status:open")
+  ) {
+    await interaction.editReply("To zgłoszenie nie jest otwarte.");
+    return;
+  }
+  if (ticketSyncEnabled()) {
+    const result = await closeInGame(channel, ownerId, member.id);
+    if (result === "linked") {
+      await interaction.editReply(
+        "Zgłoszenie rozpatrzone. Bot zamknie kanał po synchronizacji."
+      );
+      return;
+    }
+    if (result === "blocked") {
+      await interaction.editReply(
+        "Nie udało się potwierdzić uprawnień w grze. Sprawdź powiązanie konta administratora i spróbuj ponownie."
+      );
+      return;
+    }
+  }
   const nextTopic = channel.topic.replace(
     "ticket-status:open",
     "ticket-status:closed"
@@ -347,7 +382,7 @@ export async function handleTicketInteraction(interaction: Interaction) {
 
   if (interaction.customId === CLOSE_TICKET_BUTTON_ID) {
     await interaction.deferReply({ ephemeral: true });
-    await closeTicketChannel(interaction);
+    await enqueueTicketCreation(() => closeTicketChannel(interaction));
     return true;
   }
 
@@ -425,6 +460,18 @@ export function startTicketSystem(client: Client) {
 
   if (!config.DISCORD_TICKET_CATEGORY_ID) {
     console.warn("[tickets] Brak DISCORD_TICKET_CATEGORY_ID.");
+  }
+
+  if (ticketSyncEnabled()) {
+    startTicketSync(
+      client,
+      enqueueTicketCreation,
+      async (guild, ownerId, reportId) => {
+        const number = await getNextTicketNumber(guild);
+        return createPrivateChannel(guild, ownerId, number, reportId);
+      },
+      buildCloseTicketButton
+    );
   }
 
   client.on("interactionCreate", async (interaction) => {
